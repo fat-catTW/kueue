@@ -509,6 +509,8 @@ func TestUpdateConfig(t *testing.T) {
 			wantRemoteClients: map[string]*remoteClient{
 				"worker1": newTestClient(ctx, []byte(testKubeconfig("nojobwatch")), nil, nil),
 			},
+			// Reconcile again when the failing job watch reaches workerLostTimeout.
+			wantRequeueAfter: defaultWorkerLostTimeout,
 			wantClusters: []kueue.MultiKueueCluster{
 				*utiltestingapi.MakeMultiKueueCluster("worker1").
 					KubeConfig(kueue.SecretLocationType, "worker1").
@@ -937,7 +939,10 @@ func TestUpdateConfig(t *testing.T) {
 				t.Errorf("unexpected reconcile error (-want/+got):\n%s", diff)
 			}
 
-			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter); diff != "" {
+			// The requeue for a failing adapter watch is measured on the real clock, so allow for the test's run time.
+			if diff := cmp.Diff(tc.wantRequeueAfter, res.RequeueAfter, cmp.Comparer(func(a, b time.Duration) bool {
+				return (a - b).Abs() < time.Second
+			})); diff != "" {
 				t.Errorf("unexpected requeue after (-want/+got):\n%s", diff)
 			}
 
@@ -1583,6 +1588,60 @@ func TestActiveConditionSurfacesBackoff(t *testing.T) {
 	if act := apimeta.FindStatusCondition(got3.Status.Conditions, kueue.MultiKueueClusterActive); act == nil ||
 		act.ObservedGeneration != 2 {
 		t.Fatalf("want Active observed generation 2, got %+v", act)
+	}
+}
+
+func TestConnectedMessageReportsLastingAdapterWatchFailures(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	const (
+		jobKind     = "batch/v1, Kind=Job"
+		rayJobKind  = "ray.io/v1, Kind=RayJob"
+		lostTimeout = 5 * time.Minute
+	)
+	cases := map[string]struct {
+		failingSince     map[string]time.Time
+		wantMessage      string
+		wantRequeueAfter *time.Duration
+	}{
+		"no failing watch": {
+			wantMessage: "Connected",
+		},
+		"watch failing for less than workerLostTimeout is not reported": {
+			failingSince:     map[string]time.Time{rayJobKind: now.Add(-time.Minute)},
+			wantMessage:      "Connected",
+			wantRequeueAfter: new(4 * time.Minute),
+		},
+		"watch failing for workerLostTimeout is reported": {
+			failingSince: map[string]time.Time{rayJobKind: now.Add(-lostTimeout)},
+			wantMessage:  "Connected; unable to watch ray.io/v1, Kind=RayJob since 2026-12-12T09:55:00Z",
+		},
+		"only the watches failing for workerLostTimeout are reported, sorted by kind": {
+			failingSince: map[string]time.Time{
+				rayJobKind:       now.Add(-time.Hour),
+				jobKind:          now.Add(-lostTimeout - time.Second),
+				"other, Kind=Ok": now.Add(-2 * time.Minute),
+			},
+			wantMessage:      "Connected; unable to watch batch/v1, Kind=Job since 2026-12-12T09:54:59Z; unable to watch ray.io/v1, Kind=RayJob since 2026-12-12T09:00:00Z",
+			wantRequeueAfter: new(3 * time.Minute),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			cRec := newClustersReconciler(getClientBuilder(ctx).Build(), TestNamespace, withClusterWorkerLostTimeout(lostTimeout))
+			rc := newRemoteClient(cRec.localClient, nil, nil, nil, defaultOrigin, "worker1", nil)
+			rc.clock = testingclock.NewFakeClock(now)
+			rc.adapterWatchFailingSince = tc.failingSince
+			cRec.remoteClients["worker1"] = rc
+
+			gotMessage, gotRequeueAfter := cRec.connectedMessage("worker1")
+			if diff := cmp.Diff(tc.wantMessage, gotMessage); diff != "" {
+				t.Errorf("unexpected message (-want/+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantRequeueAfter, gotRequeueAfter); diff != "" {
+				t.Errorf("unexpected requeue after (-want/+got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -2432,74 +2491,163 @@ func TestRemoteClientConcurrentSetConfigAndReaders(t *testing.T) {
 }
 
 func TestRemoteClientRetriesInitialAdapterWatchFailure(t *testing.T) {
-	ctx, _ := utiltesting.ContextWithLog(t)
-
-	workloadWatcher := watch.NewFake()
-	adapterWatcher := watch.NewFake()
-	t.Cleanup(workloadWatcher.Stop)
-	t.Cleanup(adapterWatcher.Stop)
-	adapterWatchEstablished := make(chan struct{})
-	adapterEventConsumed := make(chan struct{})
-	var adapterWatchCalls atomic.Int32
-	workerClient := NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
-		Watch: func(_ context.Context, _ client.WithWatch, obj client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
-			if _, isWorkload := obj.(*kueue.WorkloadList); isWorkload {
-				return workloadWatcher, nil
-			}
-			if adapterWatchCalls.Add(1) == 1 {
-				return nil, errCannotWatch
-			}
-			close(adapterWatchEstablished)
-			return adapterWatcher, nil
+	cases := map[string]struct {
+		restConfig *rest.Config
+		// wantRetried means the worker connects and the adapter watch is retried in its goroutine;
+		// otherwise the connection attempt fails and the worker stays disconnected.
+		wantRetried bool
+	}{
+		"worker without exec credentials connects and retries the adapter watch": {
+			wantRetried: true,
 		},
-	}).Build())
-	adapters, err := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
-	if err != nil {
-		t.Fatalf("getting adapters: %v", err)
-	}
-	rc := newTestClient(ctx, []byte("placeholder"), nil, nil)
-	var jobAdapter jobframework.MultiKueueAdapter
-	for _, adapter := range adapters {
-		jobAdapter = adapter
-		break
-	}
-	rc.adapters = map[string]jobframework.MultiKueueAdapter{
-		"batch/job": &testMultiKueueAdapter{
-			MultiKueueAdapter: jobAdapter,
-			emptyList:         &batchv1.JobList{},
-			onWorkloadKeys: func() {
-				close(adapterEventConsumed)
-			},
+		"worker with exec credentials fails the connection attempt": {
+			restConfig: testRestConfig(),
 		},
 	}
-	rc.builderOverride = func(context.Context, *clientConfig, client.Options) (SelectivelyCachingClient, error) {
-		return workerClient, nil
-	}
-	t.Cleanup(rc.StopWatchers)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
 
-	refreshed, _, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
-	if err != nil {
-		t.Fatalf("unexpected error refreshing watchers: %v", err)
+			workloadWatcher := watch.NewFake()
+			adapterWatcher := watch.NewFake()
+			t.Cleanup(workloadWatcher.Stop)
+			t.Cleanup(adapterWatcher.Stop)
+			adapterWatchEstablished := make(chan struct{})
+			adapterEventConsumed := make(chan struct{})
+			var adapterWatchCalls atomic.Int32
+			workerClient := NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+				Watch: func(_ context.Context, _ client.WithWatch, obj client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					if _, isWorkload := obj.(*kueue.WorkloadList); isWorkload {
+						return workloadWatcher, nil
+					}
+					if adapterWatchCalls.Add(1) == 1 {
+						return nil, errCannotWatch
+					}
+					close(adapterWatchEstablished)
+					return adapterWatcher, nil
+				},
+			}).Build())
+			adapters, err := jobs.NewIntegrationManager().GetMultiKueueAdapters(sets.New("batch/job"))
+			if err != nil {
+				t.Fatalf("getting adapters: %v", err)
+			}
+			rc := newTestClient(ctx, []byte("placeholder"), tc.restConfig, nil)
+			var jobAdapter jobframework.MultiKueueAdapter
+			for _, adapter := range adapters {
+				jobAdapter = adapter
+				break
+			}
+			rc.adapters = map[string]jobframework.MultiKueueAdapter{
+				"batch/job": &testMultiKueueAdapter{
+					MultiKueueAdapter: jobAdapter,
+					emptyList:         &batchv1.JobList{},
+					onWorkloadKeys: func() {
+						close(adapterEventConsumed)
+					},
+				},
+			}
+			rc.builderOverride = func(context.Context, *clientConfig, client.Options) (SelectivelyCachingClient, error) {
+				return workerClient, nil
+			}
+			t.Cleanup(rc.StopWatchers)
+
+			refreshed, _, err := rc.updateConfigAndRefreshWatchers(ctx, rc.config)
+			if !tc.wantRetried {
+				if !errors.Is(err, errCannotWatch) {
+					t.Fatalf("refreshing watchers: got error %v, want %v", err, errCannotWatch)
+				}
+				if rc.connState.isConnected() {
+					t.Fatal("adapter watch failure left an exec-credentials worker connected")
+				}
+				if got := adapterWatchCalls.Load(); got != 1 {
+					t.Fatalf("adapter Watch calls = %d, want 1", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error refreshing watchers: %v", err)
+			}
+			if !refreshed {
+				t.Fatal("expected watchers to be refreshed")
+			}
+			if !rc.connState.isConnected() {
+				t.Fatal("adapter watch failure left the worker disconnected")
+			}
+			select {
+			case <-adapterWatchEstablished:
+			case <-time.After(5 * time.Second):
+				t.Fatal("adapter watcher was not retried after its initial failure")
+			}
+			if got := adapterWatchCalls.Load(); got != 2 {
+				t.Fatalf("adapter Watch calls = %d, want 2", got)
+			}
+			adapterWatcher.Add(&batchv1.Job{})
+			select {
+			case <-adapterEventConsumed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("replacement adapter watcher did not consume an event")
+			}
+			if failures, untilNext := rc.adapterWatchFailuresOlderThan(0); len(failures) != 0 || untilNext != nil {
+				t.Fatalf("the reopened adapter watch is still recorded as failing: %v", failures)
+			}
+		})
 	}
-	if !refreshed {
-		t.Fatal("expected watchers to be refreshed")
+}
+
+func TestReconnectTracksAdapterWatchFailingSince(t *testing.T) {
+	const jobKind = "batch/v1, Kind=Job"
+	firstFailure := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	now := firstFailure.Add(time.Hour)
+	cases := map[string]struct {
+		changeConfig      bool
+		adapterWatchFails bool
+		wantFailures      []adapterWatchFailure
+	}{
+		"same config keeps the first failure time of a watch that still fails": {
+			adapterWatchFails: true,
+			wantFailures:      []adapterWatchFailure{{kind: jobKind, since: firstFailure}},
+		},
+		"same config clears the failure of a watch that opens": {},
+		"changed config restarts the failure time": {
+			changeConfig:      true,
+			adapterWatchFails: true,
+			wantFailures:      []adapterWatchFailure{{kind: jobKind, since: now}},
+		},
 	}
-	if !rc.connState.isConnected() {
-		t.Fatal("adapter watch failure left the worker disconnected")
-	}
-	select {
-	case <-adapterWatchEstablished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("adapter watcher was not retried after its initial failure")
-	}
-	if got := adapterWatchCalls.Load(); got != 2 {
-		t.Fatalf("adapter Watch calls = %d, want 2", got)
-	}
-	adapterWatcher.Add(&batchv1.Job{})
-	select {
-	case <-adapterEventConsumed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("replacement adapter watcher did not consume an event")
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := utiltesting.ContextWithLog(t)
+			workerClient := NewNeverCachingClient(getClientBuilder(ctx).WithInterceptorFuncs(interceptor.Funcs{
+				Watch: func(_ context.Context, _ client.WithWatch, obj client.ObjectList, _ ...client.ListOption) (watch.Interface, error) {
+					if _, isWorkload := obj.(*kueue.WorkloadList); !isWorkload && tc.adapterWatchFails {
+						return nil, errCannotWatch
+					}
+					return watch.NewFake(), nil
+				},
+			}).Build())
+			rc := newTestClient(ctx, []byte("placeholder"), nil, nil)
+			rc.clock = testingclock.NewFakeClock(now)
+			rc.adapters = map[string]jobframework.MultiKueueAdapter{
+				jobKind: &testMultiKueueAdapter{emptyList: &batchv1.JobList{}},
+			}
+			rc.adapterWatchFailingSince = map[string]time.Time{jobKind: firstFailure}
+			rc.builderOverride = func(context.Context, *clientConfig, client.Options) (SelectivelyCachingClient, error) {
+				return workerClient, nil
+			}
+			t.Cleanup(rc.StopWatchers)
+
+			config := rc.config
+			if tc.changeConfig {
+				config = &clientConfig{Kubeconfig: []byte("other")}
+			}
+			if _, _, err := rc.updateConfigAndRefreshWatchers(ctx, config); err != nil {
+				t.Fatalf("unexpected error refreshing watchers: %v", err)
+			}
+			gotFailures, _ := rc.adapterWatchFailuresOlderThan(0)
+			if diff := cmp.Diff(tc.wantFailures, gotFailures, cmp.AllowUnexported(adapterWatchFailure{})); diff != "" {
+				t.Errorf("unexpected failing adapter watches (-want/+got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -2621,6 +2769,10 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 	}); err != nil {
 		t.Fatalf("watcher did not back off after the failed replacement: %v", err)
 	}
+	failures, _ := rc.adapterWatchFailuresOlderThan(0)
+	if diff := cmp.Diff([]adapterWatchFailure{{kind: "batch/v1, Kind=Job", since: fakeClock.Now()}}, failures, cmp.AllowUnexported(adapterWatchFailure{})); diff != "" {
+		t.Fatalf("unexpected failing adapter watches (-want/+got):\n%s", diff)
+	}
 	fakeClock.Step(retryAfter(2))
 	select {
 	case <-replacementStarted:
@@ -2635,6 +2787,9 @@ func TestAdapterWatchRetriesReplacementFailureWithoutDisconnectingWorker(t *test
 	}
 	if !rc.connState.isConnected() {
 		t.Fatal("adapter watcher ending marked the worker disconnected")
+	}
+	if failures, untilNext := rc.adapterWatchFailuresOlderThan(0); len(failures) != 0 || untilNext != nil {
+		t.Fatalf("the reopened adapter watch is still recorded as failing: %v", failures)
 	}
 }
 

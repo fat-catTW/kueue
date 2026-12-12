@@ -26,6 +26,7 @@ import (
 	rayv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -708,6 +709,18 @@ var _ = ginkgo.Describe(
 				gomega.Expect(worker1TestCluster.client.Get(worker1TestCluster.ctx, client.ObjectKeyFromObject(job), workerJob)).
 					To(gomega.Succeed())
 				gomega.Expect(workerJob.Spec.Suspend).To(gomega.HaveValue(gomega.BeFalse()))
+
+				ginkgo.By("checking that the worker stays Active and reports the failing RayJob watch", func() {
+					gomega.Eventually(func(g gomega.Gomega) {
+						cluster := &kueue.MultiKueueCluster{}
+						g.Expect(managerTestCluster.client.Get(managerTestCluster.ctx, client.ObjectKeyFromObject(workerCluster1), cluster)).
+							To(gomega.Succeed())
+						activeCondition := apimeta.FindStatusCondition(cluster.Status.Conditions, kueue.MultiKueueClusterActive)
+						g.Expect(activeCondition).NotTo(gomega.BeNil())
+						g.Expect(activeCondition.Status).To(gomega.Equal(metav1.ConditionTrue))
+						g.Expect(activeCondition.Message).To(gomega.ContainSubstring("unable to watch ray.io/v1, Kind=RayJob since "))
+					}, behavioral.Timeout, behavioral.Interval).Should(gomega.Succeed())
+				})
 			})
 		})
 	},
